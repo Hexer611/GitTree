@@ -128,6 +128,32 @@ public class BranchPushTests
         Behind = 0
     };
 
+    [Fact]
+    public void WithForceWithLease_InsertsFlagAfterPush()
+    {
+        Assert.Equal(
+            ["push", "--force-with-lease", "origin", "HEAD:refs/heads/main"],
+            BranchPush.WithForceWithLease(["push", "origin", "HEAD:refs/heads/main"]));
+        Assert.Equal(
+            ["push", "--force-with-lease", "-u", "origin", "HEAD"],
+            BranchPush.WithForceWithLease(BranchPush.Arguments(null, null)));
+        Assert.Equal(
+            ["push", "--force-with-lease", "origin"],
+            BranchPush.WithForceWithLease(["push", "--force-with-lease", "origin"]));
+    }
+
+    [Theory]
+    [InlineData("v1.0.0", true)]
+    [InlineData("release/2026-11", true)]
+    [InlineData("", false)]
+    [InlineData("HEAD", false)]
+    [InlineData("bad name", false)]
+    [InlineData("v1..2", false)]
+    public void ValidateTag_RejectsInvalidNames(string name, bool allowed)
+    {
+        Assert.Equal(allowed, BranchRefNames.ValidateTag(name) is null);
+    }
+
     private static RemoteInfo Remote(string name) => new()
     {
         Name = name,

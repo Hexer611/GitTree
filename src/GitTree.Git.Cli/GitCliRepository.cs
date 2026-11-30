@@ -16,6 +16,8 @@ public sealed class GitCliRepository : IGitRepository
 
     public string WorkingDirectory { get; }
 
+    public int HistoryLimit { get; set; } = 400;
+
     public async Task<RepositorySnapshot> RefreshAsync(CancellationToken cancellationToken = default)
     {
         var statusTask = _git.RunAsync(["status", "--porcelain=v1", "-b", "-uall", "--untracked-files=all"], cancellationToken: cancellationToken);
@@ -52,7 +54,7 @@ public sealed class GitCliRepository : IGitRepository
         {
             if (_historyReader is not null)
             {
-                commits = _historyReader.ReadCommits(WorkingDirectory);
+                commits = _historyReader.ReadCommits(WorkingDirectory, HistoryLimit);
             }
             else
             {
@@ -92,7 +94,7 @@ public sealed class GitCliRepository : IGitRepository
     private async Task<IReadOnlyList<CommitNode>> ReadLogAsync(CancellationToken cancellationToken)
     {
         var output = await _git.RunAsync(
-            ["log", "--all", "--date-order", "-n", "400", "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%D%x1e"],
+            ["log", "--all", "--date-order", "-n", HistoryLimit.ToString(System.Globalization.CultureInfo.InvariantCulture), "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%D%x1e"],
             throwOnError: false,
             cancellationToken: cancellationToken);
         return GitLogParser.Parse(output);
@@ -162,6 +164,12 @@ public sealed class GitCliRepository : IGitRepository
         args.Add("-m");
         args.Add(message);
         return _git.RunAsync(args, cancellationToken: cancellationToken);
+    }
+
+    public async Task<string> GetCommitMessageAsync(string sha, CancellationToken cancellationToken = default)
+    {
+        var output = await _git.RunAsync(["log", "-1", "--format=%B", sha], cancellationToken: cancellationToken);
+        return output.Replace("\r\n", "\n").TrimEnd();
     }
 
     public Task CheckoutAsync(string refOrSha, CancellationToken cancellationToken = default)
@@ -246,7 +254,7 @@ public sealed class GitCliRepository : IGitRepository
         return string.IsNullOrWhiteSpace(output) ? "Pulled. Already up to date." : output;
     }
 
-    public async Task<string> PushAsync(string? remote = null, string? branch = null, CancellationToken cancellationToken = default)
+    public async Task<string> PushAsync(string? remote = null, string? branch = null, bool forceWithLease = false, CancellationToken cancellationToken = default)
     {
         IReadOnlyList<string> args;
         if (string.IsNullOrWhiteSpace(remote) && string.IsNullOrWhiteSpace(branch))
@@ -256,8 +264,47 @@ public sealed class GitCliRepository : IGitRepository
         else
             args = ["push", "-u", remote ?? "origin", branch];
 
+        if (forceWithLease)
+            args = BranchPush.WithForceWithLease(args);
+
         var output = await _git.RunCaptureAsync(args, cancellationToken);
-        return string.IsNullOrWhiteSpace(output) ? "Pushed." : output;
+        if (string.IsNullOrWhiteSpace(output))
+            return forceWithLease ? "Force pushed (with lease)." : "Pushed.";
+        return output;
+    }
+
+    public Task CreateTagAsync(string name, string sha, string? message = null, CancellationToken cancellationToken = default)
+    {
+        var args = new List<string> { "tag" };
+        if (!string.IsNullOrWhiteSpace(message))
+        {
+            args.Add("-a");
+            args.Add(name);
+            args.Add("-m");
+            args.Add(message);
+        }
+        else
+        {
+            args.Add(name);
+        }
+
+        args.Add(sha);
+        return _git.RunAsync(args, cancellationToken: cancellationToken);
+    }
+
+    public Task DeleteTagAsync(string name, CancellationToken cancellationToken = default)
+        => _git.RunAsync(["tag", "-d", name], cancellationToken: cancellationToken);
+
+    public async Task<string> PushTagAsync(string remote, string name, CancellationToken cancellationToken = default)
+    {
+        var output = await _git.RunCaptureAsync(["push", remote, $"refs/tags/{name}"], cancellationToken);
+        return string.IsNullOrWhiteSpace(output) ? $"Pushed tag {name} to {remote}." : output;
+    }
+
+    public async Task<string> DeleteRemoteTagAsync(string remote, string name, CancellationToken cancellationToken = default)
+    {
+        var output = await _git.RunCaptureAsync(["push", remote, "--delete", $"refs/tags/{name}"], cancellationToken);
+        return string.IsNullOrWhiteSpace(output) ? $"Deleted tag {name} from {remote}." : output;
     }
 
     private async Task<IReadOnlyList<string>> DefaultPushArgumentsAsync(CancellationToken cancellationToken)

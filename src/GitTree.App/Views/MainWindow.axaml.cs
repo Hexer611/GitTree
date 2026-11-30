@@ -33,8 +33,24 @@ public partial class MainWindow : Window
                     });
                 };
             }
+
+            this.FindControl<ListBox>("CommitList")?.AddHandler(
+                ScrollViewer.ScrollChangedEvent, OnCommitListScrollChanged);
         };
         Closing += (_, _) => WindowPlacement.Save(this);
+    }
+
+    private void OnCommitListScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (e.Source is not ScrollViewer viewer || DataContext is not MainViewModel vm)
+            return;
+        if (!vm.HasMoreCommits || vm.IsLoadingMoreCommits || e.OffsetDelta.Y <= 0)
+            return;
+
+        // Load the next page once the user scrolls within a few rows of the end.
+        var remaining = viewer.Extent.Height - viewer.Viewport.Height - viewer.Offset.Y;
+        if (remaining < 200 && vm.LoadMoreCommitsCommand.CanExecute(null))
+            vm.LoadMoreCommitsCommand.Execute(null);
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)

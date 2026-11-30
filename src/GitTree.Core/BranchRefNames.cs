@@ -15,6 +15,17 @@ public static class BranchRefNames
         return null;
     }
 
+    public static string? ValidateTag(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return "Enter a tag name.";
+
+        var value = name.Trim();
+        if (value.Equals("HEAD", StringComparison.Ordinal) || !IsAcceptable(value))
+            return "That tag name is not allowed.";
+        return null;
+    }
+
     public static string MergeRef(string branch) => "refs/heads/" + branch.Trim();
 
     public static string? BranchFromMerge(string? merge)

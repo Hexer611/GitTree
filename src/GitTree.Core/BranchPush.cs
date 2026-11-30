@@ -46,6 +46,21 @@ public static class BranchPush
         return ["push", target.Value.Remote, target.Value.Refspec(localBranch)];
     }
 
+    /// <summary>
+    /// Adds --force-with-lease right after "push", so the push is refused when
+    /// the remote branch moved since the last fetch.
+    /// </summary>
+    public static IReadOnlyList<string> WithForceWithLease(IReadOnlyList<string> pushArgs)
+    {
+        if (pushArgs.Count == 0 || !pushArgs[0].Equals("push", StringComparison.Ordinal))
+            return pushArgs;
+        if (pushArgs.Contains("--force-with-lease"))
+            return pushArgs;
+        var list = new List<string>(pushArgs.Count + 1) { pushArgs[0], "--force-with-lease" };
+        list.AddRange(pushArgs.Skip(1));
+        return list;
+    }
+
     public static Dictionary<string, BranchPushTarget> ParseConfig(string output)
     {
         var remotes = new Dictionary<string, string>(StringComparer.Ordinal);

@@ -1031,6 +1031,129 @@ public class GitCliRepositoryTests
         }
     }
 
+    [Fact]
+    public async Task AmendReplacesLastCommitAndKeepsItsMessageReadable()
+    {
+        var root = CreateTempRepo();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "a.txt"), "one\n");
+            using var repo = new GitCliRepository(root);
+            await repo.StageAsync(["a.txt"]);
+            await repo.CommitAsync("first line\n\nbody text");
+            var before = await repo.RefreshAsync();
+
+            Assert.Equal("first line\n\nbody text", await repo.GetCommitMessageAsync("HEAD"));
+
+            await File.WriteAllTextAsync(Path.Combine(root, "b.txt"), "two\n");
+            await repo.StageAsync(["b.txt"]);
+            await repo.CommitAsync("reworded", amend: true);
+            var after = await repo.RefreshAsync();
+
+            Assert.NotEqual(before.HeadSha, after.HeadSha);
+            Assert.Single(after.Commits);
+            Assert.Equal("reworded", after.Commits[0].Subject);
+            Assert.Contains("b.txt", RunCapture(root, "show", "--name-only", "--format=", "HEAD"));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HistoryLimitCapsLoadedCommits(bool useLibGit2)
+    {
+        var root = CreateTempRepo();
+        try
+        {
+            for (var i = 0; i < 5; i++)
+                Run(root, "commit", "--allow-empty", "-m", $"c{i}");
+
+            using var repo = new GitCliRepository(root, useLibGit2 ? new LibGit2HistoryReader() : null)
+            {
+                HistoryLimit = 3
+            };
+            Assert.Equal(3, (await repo.RefreshAsync()).Commits.Count);
+
+            repo.HistoryLimit = 6;
+            Assert.Equal(5, (await repo.RefreshAsync()).Commits.Count);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task TagsCanBeCreatedPushedAndDeleted()
+    {
+        var bare = CreateBareRepo();
+        var root = CreateTempRepo();
+        try
+        {
+            using var repo = new GitCliRepository(root);
+            Run(root, "commit", "--allow-empty", "-m", "first");
+            var first = (await repo.RefreshAsync()).HeadSha;
+            Run(root, "commit", "--allow-empty", "-m", "second");
+            Run(root, "remote", "add", "origin", bare);
+
+            await repo.CreateTagAsync("v1", first);
+            await repo.CreateTagAsync("v2", "HEAD", "Release 2");
+            var snapshot = await repo.RefreshAsync();
+            Assert.Contains(snapshot.Tags, t => t.Name == "v1");
+            Assert.Contains(snapshot.Tags, t => t.Name == "v2");
+            Assert.Equal(first, RunCapture(root, "rev-parse", "v1^{commit}").Trim());
+            Assert.Equal("commit", RunCapture(root, "cat-file", "-t", "v1").Trim());
+            Assert.Equal("tag", RunCapture(root, "cat-file", "-t", "v2").Trim());
+
+            await repo.PushTagAsync("origin", "v2");
+            Assert.True(RefExists(bare, "refs/tags/v2"));
+            Assert.False(RefExists(bare, "refs/tags/v1"));
+
+            await repo.DeleteRemoteTagAsync("origin", "v2");
+            Assert.False(RefExists(bare, "refs/tags/v2"));
+
+            await repo.DeleteTagAsync("v1");
+            Assert.DoesNotContain((await repo.RefreshAsync()).Tags, t => t.Name == "v1");
+        }
+        finally
+        {
+            TryDelete(root);
+            TryDelete(bare);
+        }
+    }
+
+    [Fact]
+    public async Task ForcePushWithLeaseReplacesRewrittenRemoteBranch()
+    {
+        var bare = CreateBareRepo();
+        var root = CreateTempRepo();
+        try
+        {
+            using var repo = new GitCliRepository(root);
+            await File.WriteAllTextAsync(Path.Combine(root, "a.txt"), "one\n");
+            await repo.StageAsync(["a.txt"]);
+            await repo.CommitAsync("first");
+            Run(root, "remote", "add", "origin", bare);
+            Run(root, "push", "-u", "origin", "main");
+
+            await repo.CommitAsync("first rewritten", amend: true);
+            await Assert.ThrowsAnyAsync<Exception>(() => repo.PushAsync());
+
+            await repo.PushAsync(forceWithLease: true);
+            var head = RunCapture(root, "rev-parse", "HEAD").Trim();
+            Assert.Equal(head, RunCapture(bare, "rev-parse", "refs/heads/main").Trim());
+        }
+        finally
+        {
+            TryDelete(root);
+            TryDelete(bare);
+        }
+    }
+
     private static string CreateTempRepo()
     {
         var root = Path.Combine(Path.GetTempPath(), "gittree-tests", Guid.NewGuid().ToString("N"));

@@ -28,6 +28,11 @@ public partial class MainViewModel : ViewModelBase
     private List<DiffLine> _diffLineSelection = [];
     private IReadOnlyList<BranchRef> _branches = [];
     private IReadOnlyList<RemoteInfo> _remotes = [];
+    private IReadOnlyList<TagRef> _tags = [];
+    private const int HistoryPageSize = 400;
+    private int _historyLimit = HistoryPageSize;
+    private bool _keepCommitScroll;
+    private string? _amendPrefill;
 
     public Window? Host { get; set; }
 
@@ -45,6 +50,9 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty] private bool _isMerging;
     [ObservableProperty] private bool _isRebasing;
     [ObservableProperty] private string _commitMessage = "";
+    [ObservableProperty] private bool _amendCommit;
+    [ObservableProperty] private bool _hasMoreCommits;
+    [ObservableProperty] private bool _isLoadingMoreCommits;
     [ObservableProperty] private string _newBranchName = "";
     [ObservableProperty] private string _conflictFileText = "";
     [ObservableProperty] private string _diffHeader = "Diff";
@@ -120,6 +128,7 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty] private WorktreeInfo? _selectedWorktree;
     [ObservableProperty] private RecentRepoItem? _selectedRecent;
 
+    public string CommitButtonLabel => AmendCommit ? "Amend last commit" : "Commit";
     public bool ShowWorkspace => HasRepo && !IsMissingRepo;
     public bool ShowHome => !HasRepo && !IsMissingRepo;
     public bool HasSelectedLocalBranch => SelectedLocalBranch is not null;
@@ -155,6 +164,41 @@ public partial class MainViewModel : ViewModelBase
 
         HasRecents = RecentRepositories.Count > 0;
         _ = LoadRecentDetailsAsync();
+    }
+
+    partial void OnAmendCommitChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CommitButtonLabel));
+        if (value)
+        {
+            _ = PrefillAmendMessageAsync();
+            return;
+        }
+
+        // Leaving amend mode: drop the message we filled in, keep anything the user typed.
+        if (_amendPrefill is not null && CommitMessage == _amendPrefill)
+            CommitMessage = "";
+        _amendPrefill = null;
+    }
+
+    private async Task PrefillAmendMessageAsync()
+    {
+        if (_repo is null || !string.IsNullOrWhiteSpace(CommitMessage))
+            return;
+
+        try
+        {
+            var message = await _repo.GetCommitMessageAsync("HEAD");
+            if (!AmendCommit || !string.IsNullOrWhiteSpace(CommitMessage))
+                return;
+            _amendPrefill = message;
+            CommitMessage = message;
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = $"Cannot amend: {ex.Message}";
+            AmendCommit = false;
+        }
     }
 
     partial void OnErrorMessageChanged(string value) => HasError = !string.IsNullOrWhiteSpace(value);
@@ -672,7 +716,9 @@ public partial class MainViewModel : ViewModelBase
 
         _watcher?.Dispose();
         _repo?.Dispose();
-        _repo = new GitCliRepository(root, new LibGit2HistoryReader());
+        _historyLimit = HistoryPageSize;
+        AmendCommit = false;
+        _repo = new GitCliRepository(root, new LibGit2HistoryReader()) { HistoryLimit = _historyLimit };
         _settings.RememberRepository(root);
         RememberRecent(root, bumpRecent);
         HasRecents = RecentRepositories.Count > 0;
@@ -880,7 +926,15 @@ public partial class MainViewModel : ViewModelBase
         IsMerging = snapshot.Operation.IsMerging;
         IsRebasing = snapshot.Operation.IsRebasing;
 
-        Replace(Commits, snapshot.Commits);
+        var selectedSha = SelectedCommit?.Sha;
+        if (_keepCommitScroll)
+            SyncInPlace(Commits, snapshot.Commits);
+        else
+            Replace(Commits, snapshot.Commits);
+        if (_keepCommitScroll && selectedSha is not null && SelectedCommit is null)
+            SelectedCommit = Commits.FirstOrDefault(c => c.Sha == selectedSha);
+        HasMoreCommits = snapshot.Commits.Count >= _historyLimit;
+        _tags = snapshot.Tags;
         Replace(Unstaged,
             snapshot.Changes.Where(c => c.IsConflict)
                 .Concat(snapshot.Changes.Where(c => c.IsUnstaged && !c.IsConflict)));
@@ -1032,11 +1086,54 @@ public partial class MainViewModel : ViewModelBase
         }
 
         var message = CommitMessage;
+        var amend = AmendCommit;
+        _pendingStatus = amend ? "Amended the last commit." : null;
         return MutateAsync(async r =>
         {
-            await r.CommitAsync(message);
+            await r.CommitAsync(message, amend);
+            _amendPrefill = null;
+            AmendCommit = false;
             CommitMessage = "";
         });
+    }
+
+    [RelayCommand]
+    private async Task LoadMoreCommitsAsync()
+    {
+        if (_repo is null || IsLoadingMoreCommits || !HasMoreCommits)
+            return;
+
+        IsLoadingMoreCommits = true;
+        _historyLimit += HistoryPageSize;
+        _repo.HistoryLimit = _historyLimit;
+        _keepCommitScroll = true;
+        try
+        {
+            await RefreshAsync();
+        }
+        finally
+        {
+            _keepCommitScroll = false;
+            IsLoadingMoreCommits = false;
+        }
+    }
+
+    private async Task<bool> ConfirmAsync(string title, string message, string confirmLabel)
+    {
+        if (Host is null)
+            return false;
+        var dialog = new ConfirmViewModel(title, message, confirmLabel);
+        await new ConfirmWindow { DataContext = dialog }.ShowDialog(Host);
+        return dialog.Confirmed;
+    }
+
+    private IReadOnlyList<string> RemoteNames() =>
+        _remotes.Select(r => r.Name).Distinct(StringComparer.Ordinal).ToList();
+
+    private string? DefaultRemote()
+    {
+        var names = RemoteNames();
+        return names.FirstOrDefault(n => n == "origin") ?? names.FirstOrDefault();
     }
 
     [RelayCommand]
@@ -1050,6 +1147,32 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand]
     private Task PushAsync() => MutateAsync(async r =>
         _pendingStatus = await r.PushAsync());
+
+    [RelayCommand]
+    private async Task ForcePushAsync()
+    {
+        if (_repo is null)
+            return;
+        if (IsDetached)
+        {
+            ErrorMessage = "Check out a branch before force pushing.";
+            return;
+        }
+
+        var target = !string.IsNullOrWhiteSpace(UpstreamName)
+            ? UpstreamName
+            : ConfiguredPushTarget.TrimStart('\u2192', ' ');
+        var where = string.IsNullOrWhiteSpace(target) ? "its remote" : target;
+        var ok = await ConfirmAsync(
+            "Force Push",
+            $"Force push {CurrentBranch} to {where}?\n\nThis replaces the remote branch with your local one. " +
+            "It uses --force-with-lease, so Git refuses if someone else pushed commits you have not fetched yet.",
+            "Force push");
+        if (!ok)
+            return;
+
+        await MutateAsync(async r => _pendingStatus = await r.PushAsync(forceWithLease: true));
+    }
 
     [RelayCommand]
     private Task CreateBranchAsync()
@@ -1400,6 +1523,84 @@ public partial class MainViewModel : ViewModelBase
         if (SelectedTag is null)
             return Task.CompletedTask;
         return MutateAsync(r => r.CheckoutAsync(SelectedTag.Name));
+    }
+
+    [RelayCommand]
+    private async Task CreateTagAsync()
+    {
+        if (SelectedCommit is null || Host is null)
+            return;
+
+        var commit = SelectedCommit;
+        var dialog = new CreateTagViewModel(commit, _tags.Select(t => t.Name), RemoteNames());
+        await new CreateTagWindow { DataContext = dialog }.ShowDialog(Host);
+        if (!dialog.Confirmed)
+            return;
+
+        var name = dialog.ConfirmedName;
+        var message = dialog.ConfirmedMessage;
+        var pushTo = dialog.PushToRemote ? dialog.SelectedRemote : null;
+        _pendingStatus = $"Created tag {name} at {commit.ShortSha}.";
+        await MutateAsync(async r =>
+        {
+            await r.CreateTagAsync(name, commit.Sha, message);
+            if (pushTo is not null)
+                _pendingStatus = await r.PushTagAsync(pushTo, name);
+        });
+    }
+
+    [RelayCommand]
+    private Task PushTagAsync()
+    {
+        if (SelectedTag is null)
+            return Task.CompletedTask;
+
+        var remote = DefaultRemote();
+        if (remote is null)
+        {
+            ErrorMessage = "This repository has no remote to push the tag to.";
+            return Task.CompletedTask;
+        }
+
+        var name = SelectedTag.Name;
+        return MutateAsync(async r => _pendingStatus = await r.PushTagAsync(remote, name));
+    }
+
+    [RelayCommand]
+    private async Task DeleteTagAsync()
+    {
+        if (SelectedTag is null)
+            return;
+
+        var name = SelectedTag.Name;
+        if (!await ConfirmAsync("Delete Tag",
+                $"Delete the local tag {name}?\n\nThe tag stays on any remote it was pushed to.", "Delete"))
+            return;
+
+        _pendingStatus = $"Deleted tag {name}.";
+        await MutateAsync(r => r.DeleteTagAsync(name));
+    }
+
+    [RelayCommand]
+    private async Task DeleteRemoteTagAsync()
+    {
+        if (SelectedTag is null)
+            return;
+
+        var remote = DefaultRemote();
+        if (remote is null)
+        {
+            ErrorMessage = "This repository has no remote.";
+            return;
+        }
+
+        var name = SelectedTag.Name;
+        if (!await ConfirmAsync("Delete Remote Tag",
+                $"Delete the tag {name} from {remote}?\n\nThis changes the shared remote for everyone. Your local tag is kept.",
+                "Delete from remote"))
+            return;
+
+        await MutateAsync(async r => _pendingStatus = await r.DeleteRemoteTagAsync(remote, name));
     }
 
     [RelayCommand]
@@ -2000,6 +2201,21 @@ public partial class MainViewModel : ViewModelBase
         target.Clear();
         foreach (var item in items)
             target.Add(item);
+    }
+
+    /// <summary>
+    /// Updates rows in place and appends new ones, so the list keeps its scroll
+    /// position instead of jumping back to the top after a Clear.
+    /// </summary>
+    private static void SyncInPlace<T>(ObservableCollection<T> target, IReadOnlyList<T> items)
+    {
+        var shared = Math.Min(target.Count, items.Count);
+        for (var i = 0; i < shared; i++)
+            target[i] = items[i];
+        while (target.Count > items.Count)
+            target.RemoveAt(target.Count - 1);
+        for (var i = shared; i < items.Count; i++)
+            target.Add(items[i]);
     }
 
     private static void Replace<T>(ObservableCollection<T> target, IEnumerable<T> items)

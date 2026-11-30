@@ -120,6 +120,9 @@ public interface IGitRepository : IDisposable
 {
     string WorkingDirectory { get; }
 
+    /// <summary>Maximum number of commits the history graph loads.</summary>
+    int HistoryLimit { get; set; }
+
     Task<RepositorySnapshot> RefreshAsync(CancellationToken cancellationToken = default);
 
     Task StageAsync(IEnumerable<string> paths, CancellationToken cancellationToken = default);
@@ -127,6 +130,7 @@ public interface IGitRepository : IDisposable
     Task DiscardAsync(IEnumerable<string> paths, CancellationToken cancellationToken = default);
     Task ApplyDiffPatchAsync(string patch, DiffPatchAction action, CancellationToken cancellationToken = default);
     Task CommitAsync(string message, bool amend = false, CancellationToken cancellationToken = default);
+    Task<string> GetCommitMessageAsync(string sha, CancellationToken cancellationToken = default);
 
     Task CheckoutAsync(string refOrSha, CancellationToken cancellationToken = default);
     Task ResetAsync(string sha, ResetMode mode, CancellationToken cancellationToken = default);
@@ -140,7 +144,12 @@ public interface IGitRepository : IDisposable
 
     Task<string> FetchAsync(string? remote = null, CancellationToken cancellationToken = default);
     Task<string> PullAsync(CancellationToken cancellationToken = default);
-    Task<string> PushAsync(string? remote = null, string? branch = null, CancellationToken cancellationToken = default);
+    Task<string> PushAsync(string? remote = null, string? branch = null, bool forceWithLease = false, CancellationToken cancellationToken = default);
+
+    Task CreateTagAsync(string name, string sha, string? message = null, CancellationToken cancellationToken = default);
+    Task DeleteTagAsync(string name, CancellationToken cancellationToken = default);
+    Task<string> PushTagAsync(string remote, string name, CancellationToken cancellationToken = default);
+    Task<string> DeleteRemoteTagAsync(string remote, string name, CancellationToken cancellationToken = default);
 
     Task StashSaveAsync(string? message = null, IReadOnlyList<string>? paths = null, CancellationToken cancellationToken = default);
     Task StashApplyAsync(int index, IReadOnlyList<string>? paths = null, CancellationToken cancellationToken = default);
